@@ -1,10 +1,9 @@
 /*
- * SPDX-FileCopyrightText: 2015-2025 Espressif Systems (Shanghai) CO LTD
+ * SPDX-FileCopyrightText: 2015-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <string.h>
-#include "sdkconfig.h"
 #include "mdns_private.h"
 #include "mdns_browser.h"
 #include "mdns_mem_caps.h"
@@ -15,6 +14,11 @@
 #include "mdns_netif.h"
 #include "mdns_service.h"
 #include "esp_log.h"
+#include "mdns_cache.h"
+
+#define MDNS_CACHE_RECORD_BROWSE_SHARED (mdns_cache_record_mask_t) \
+                                        (MDNS_CACHE_RECORD_SRV | MDNS_CACHE_RECORD_TXT | MDNS_CACHE_RECORD_ADDR)
+#define MDNS_SUBTYPE_MAX_LEN 63
 
 static const char *TAG = "mdns_browser";
 
@@ -48,36 +52,20 @@ static esp_err_t send_browse_action(mdns_action_type_t type, mdns_browse_t *brow
  */
 static void browse_item_free(mdns_browse_t *browse)
 {
+    if (!browse) {
+        return;
+    }
+
     mdns_mem_free(browse->service);
     mdns_mem_free(browse->proto);
-    if (browse->result) {
-        mdns_priv_query_results_free(browse->result);
-    }
+    mdns_mem_free(browse->subtype);
     mdns_mem_free(browse);
-}
-
-static void browse_sync(mdns_browse_sync_t *browse_sync)
-{
-    mdns_browse_t *browse = browse_sync->browse;
-    mdns_browse_result_sync_t *sync_result = browse_sync->sync_result;
-    while (sync_result) {
-        mdns_result_t *result = sync_result->result;
-        DBG_BROWSE_RESULTS(result, browse_sync->browse);
-        browse->notifier(result);
-        if (result->ttl == 0) {
-            queueDetach(mdns_result_t, browse->result, result);
-            // Just free current result
-            result->next = NULL;
-            mdns_query_results_free(result);
-        }
-        sync_result = sync_result->next;
-    }
 }
 
 /**
  * @brief  Send PTR query packet to all available interfaces for browsing.
  */
-static void browse_send(mdns_browse_t *browse, mdns_if_t interface)
+static void browse_send(mdns_browse_t *browse, mdns_if_t interface, mdns_ip_protocol_t ip_protocol)
 {
     // Using search once for sending the PTR query
     mdns_search_once_t search = {0};
@@ -85,22 +73,20 @@ static void browse_send(mdns_browse_t *browse, mdns_if_t interface)
     search.instance = NULL;
     search.service = browse->service;
     search.proto = browse->proto;
+    search.subtype = browse->subtype;
     search.type = MDNS_TYPE_PTR;
     search.unicast = false;
     search.result = NULL;
     search.next = NULL;
-
-    for (uint8_t protocol_idx = 0; protocol_idx < MDNS_IP_PROTOCOL_MAX; protocol_idx++) {
-        mdns_priv_query_send(&search, interface, (mdns_ip_protocol_t) protocol_idx);
-    }
+    mdns_priv_query_send(&search, interface, ip_protocol);
 }
 
-void mdns_priv_browse_send_all(mdns_if_t mdns_if)
+void mdns_priv_browse_send_by_ip_protocol(mdns_if_t mdns_if, mdns_ip_protocol_t ip_protocol)
 {
-    mdns_browse_t *browse = s_browse;
-    while (browse) {
-        browse_send(browse, mdns_if);
-        browse = browse->next;
+    for (mdns_browse_t *browse = s_browse; browse; browse = browse->next) {
+        if (browse->state == BROWSE_RUNNING) {
+            browse_send(browse, mdns_if, ip_protocol);
+        }
     }
 }
 
@@ -114,31 +100,77 @@ void mdns_priv_browse_free(void)
 }
 
 /**
- * @brief  Mark browse as finished, remove and free it from browse chain
+ * @brief Check if a browse matches a given service and proto.
+ */
+static bool browse_matches_identity(const mdns_browse_t *browse, const char *service, const char *proto)
+{
+    return browse && mdns_utils_str_case_equal(browse->service, service) && mdns_utils_str_case_equal(browse->proto, proto);
+}
+
+/**
+ * @brief Check if a browse matches a given service, proto, and possible subtype.
+ */
+static bool browse_matches_identity_with_subtype(const mdns_browse_t *browse, const char *service, const char *proto, const char *subtype)
+{
+    return browse_matches_identity(browse, service, proto) && mdns_utils_str_case_equal_nullable(browse->subtype, subtype);
+}
+
+/**
+ * @brief Get the non-BROWSE_OFF browse item with the given service, proto, and subtype.
+ */
+static mdns_browse_t *get_non_off_browse_item(const char *service, const char *proto, const char *subtype)
+{
+    for (mdns_browse_t *it = s_browse; it; it = it->next) {
+        if (it->state != BROWSE_OFF && browse_matches_identity_with_subtype(it, service, proto, subtype)) {
+            return it;
+        }
+    }
+    return NULL;
+}
+
+bool mdns_priv_browse_has_service(const char *service, const char *proto)
+{
+    for (const mdns_browse_t *it = s_browse; it; it = it->next) {
+        if (it->state == BROWSE_RUNNING && browse_matches_identity(it, service, proto)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool mdns_priv_browse_has_subtype(const char *service, const char *proto, const char *subtype)
+{
+    for (const mdns_browse_t *it = s_browse; it; it = it->next) {
+        if (it->state == BROWSE_RUNNING && browse_matches_identity_with_subtype(it, service, proto, subtype)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief  Remove and free the browse from browse linked list
  */
 static void browse_finish(mdns_browse_t *browse)
 {
-    browse->state = BROWSE_OFF;
-    mdns_browse_t *b = s_browse;
-    mdns_browse_t *target_free = NULL;
-    while (b) {
-        if (strlen(b->service) == strlen(browse->service) && memcmp(b->service, browse->service, strlen(b->service)) == 0 &&
-                strlen(b->proto) == strlen(browse->proto) && memcmp(b->proto, browse->proto, strlen(b->proto)) == 0) {
-            target_free = b;
-            b = b->next;
-            queueDetach(mdns_browse_t, s_browse, target_free);
-            browse_item_free(target_free);
-        } else {
-            b = b->next;
+    if (!browse) {
+        return;
+    }
+
+    for (mdns_browse_t *it = s_browse; it; it = it->next) {
+        if (it == browse) {
+            queueDetach(mdns_browse_t, s_browse, it);
+            browse_item_free(it);
+            mdns_priv_cache_trim_unsubscribed_records(esp_timer_get_time());
+            return;
         }
     }
-    browse_item_free(browse);
 }
 
 /**
  * @brief  Allocate new browse structure
  */
-static mdns_browse_t *browse_init(const char *service, const char *proto, mdns_browse_notify_t notifier)
+static mdns_browse_t *browse_init(const char *service, const char *proto, const char *subtype, mdns_browse_notify_t notifier)
 {
     mdns_browse_t *browse = (mdns_browse_t *)mdns_mem_malloc(sizeof(mdns_browse_t));
 
@@ -157,10 +189,17 @@ static mdns_browse_t *browse_init(const char *service, const char *proto, mdns_b
             return NULL;
         }
     }
-
     if (!mdns_utils_str_null_or_empty(proto)) {
         browse->proto = mdns_mem_strndup(proto, MDNS_NAME_BUF_LEN - 1);
         if (!browse->proto) {
+            browse_item_free(browse);
+            return NULL;
+        }
+    }
+
+    if (!mdns_utils_str_null_or_empty(subtype)) {
+        browse->subtype = mdns_mem_strndup(subtype, MDNS_NAME_BUF_LEN - 1);
+        if (!browse->subtype) {
             browse_item_free(browse);
             return NULL;
         }
@@ -171,90 +210,65 @@ static mdns_browse_t *browse_init(const char *service, const char *proto, mdns_b
 }
 
 /**
- * @brief  Add new browse to the browse chain
+ * @brief  Send initial PTR queries for a registered browse.
  */
-static void browse_add(mdns_browse_t *browse)
+static void browse_start(mdns_browse_t *browse)
 {
+    if (!browse || browse->state != BROWSE_INIT) {
+        return;
+    }
     browse->state = BROWSE_RUNNING;
-    mdns_browse_t *queue = s_browse;
-    bool found = false;
-    // looking for this browse in active browses
-    while (queue) {
-        if (strlen(queue->service) == strlen(browse->service) && memcmp(queue->service, browse->service, strlen(queue->service)) == 0 &&
-                strlen(queue->proto) == strlen(browse->proto) && memcmp(queue->proto, browse->proto, strlen(queue->proto)) == 0) {
-            found = true;
-            break;
-        }
-        queue = queue->next;
-    }
-    if (!found) {
-        browse->next = s_browse;
-        s_browse = browse;
-    }
+    mdns_priv_cache_notify_browse(browse);
     for (uint8_t interface_idx = 0; interface_idx < MDNS_MAX_INTERFACES; interface_idx++) {
-        browse_send(browse, (mdns_if_t) interface_idx);
-    }
-    if (found) {
-        browse_item_free(browse);
+        for (uint8_t protocol_idx = 0; protocol_idx < MDNS_IP_PROTOCOL_MAX; protocol_idx++) {
+            browse_send(browse, (mdns_if_t) interface_idx, (mdns_ip_protocol_t) protocol_idx);
+        }
     }
 }
 
-/**
- * @brief  Called from packet parser to find matching running search
- */
-mdns_browse_t *mdns_priv_browse_find(mdns_name_t *name, uint16_t type, mdns_if_t tcpip_if, mdns_ip_protocol_t ip_protocol)
+mdns_browse_t *mdns_priv_browse_find_consumer(mdns_name_t *name, uint16_t type, mdns_if_t tcpip_if, mdns_ip_protocol_t ip_protocol)
 {
-    mdns_browse_t *b = s_browse;
-    // For browse, we only care about the SRV, TXT, A and AAAA
-    if (type != MDNS_TYPE_SRV && type != MDNS_TYPE_A && type != MDNS_TYPE_AAAA && type != MDNS_TYPE_TXT) {
-        return NULL;
-    }
-    mdns_result_t *r = NULL;
-    while (b) {
-        if (type == MDNS_TYPE_SRV || type == MDNS_TYPE_TXT) {
-            if (strcasecmp(name->service, b->service)
-                    || strcasecmp(name->proto, b->proto)) {
-                b = b->next;
-                continue;
-            }
-            return b;
-        } else if (type == MDNS_TYPE_A || type == MDNS_TYPE_AAAA) {
-            r = b->result;
-            while (r) {
-                if (r->esp_netif == mdns_priv_get_esp_netif(tcpip_if) && r->ip_protocol == ip_protocol && !mdns_utils_str_null_or_empty(r->hostname) && !strcasecmp(name->host, r->hostname)) {
-                    return b;
-                }
-                r = r->next;
-            }
-            b = b->next;
+    for (mdns_browse_t *it = s_browse; it; it = it->next) {
+        if (it->state != BROWSE_RUNNING) {
             continue;
         }
+        // For browse, we only care about PTR, SRV, TXT, A and AAAA
+        switch (type) {
+        case MDNS_TYPE_PTR: {
+            bool subtype_matches = name->sub ? mdns_utils_str_case_equal(name->host, it->subtype) :
+                                   mdns_utils_str_null_or_empty(it->subtype);
+            if (mdns_utils_str_case_equal(name->service, it->service) && mdns_utils_str_case_equal(name->proto, it->proto)
+                    && subtype_matches) {
+                return it;
+            }
+            break;
+        }
+        case MDNS_TYPE_SRV:
+        case MDNS_TYPE_TXT:
+            if (mdns_utils_str_case_equal(name->service, it->service) && mdns_utils_str_case_equal(name->proto, it->proto)) {
+                return it;
+            }
+            break;
+        case MDNS_TYPE_A:
+        case MDNS_TYPE_AAAA:
+            if (mdns_priv_cache_host_has_service(name->host, mdns_priv_get_esp_netif(tcpip_if),
+                                                 ip_protocol, it->service, it->proto)) {
+                return it;
+            }
+            break;
+        default:
+            return NULL;
+        }
     }
-    return b;
-}
-
-static void sync_browse_result_link_free(mdns_browse_sync_t *browse_sync)
-{
-    mdns_browse_result_sync_t *current = browse_sync->sync_result;
-    mdns_browse_result_sync_t *need_free;
-    while (current) {
-        need_free = current;
-        current = current->next;
-        mdns_mem_free(need_free);
-    }
-    mdns_mem_free(browse_sync);
+    return NULL;
 }
 
 void mdns_priv_browse_action(mdns_action_t *action, mdns_action_subtype_t type)
 {
     if (type == ACTION_RUN) {
         switch (action->type) {
-        case ACTION_BROWSE_ADD:
-            browse_add(action->data.browse_add.browse);
-            break;
-        case ACTION_BROWSE_SYNC:
-            browse_sync(action->data.browse_sync.browse_sync);
-            sync_browse_result_link_free(action->data.browse_sync.browse_sync);
+        case ACTION_BROWSE_START:
+            browse_start(action->data.browse_add.browse);
             break;
         case ACTION_BROWSE_END:
             browse_finish(action->data.browse_add.browse);
@@ -264,357 +278,181 @@ void mdns_priv_browse_action(mdns_action_t *action, mdns_action_subtype_t type)
         }
         return;
     }
-    if (type == ACTION_CLEANUP) {
-        switch (action->type) {
-        case ACTION_BROWSE_ADD:
-        //fallthrough
-        case ACTION_BROWSE_END:
-            browse_item_free(action->data.browse_add.browse);
-            break;
-        case ACTION_BROWSE_SYNC:
-            sync_browse_result_link_free(action->data.browse_sync.browse_sync);
-            break;
-        default:
-            abort();
-        }
-        return;
-    }
-
 }
 
 /**
- * @brief  Add result to browse, only add when the result is a new one.
+ * @brief Check if a running browse `_service._proto` matches a service cache `_service._proto`.
  */
-static esp_err_t add_browse_result(mdns_browse_sync_t *sync_browse, mdns_result_t *r)
+static bool browse_matches_service_cache(const mdns_browse_t *browse, const mdns_service_cache_t *service)
 {
-    mdns_browse_result_sync_t *sync_r = sync_browse->sync_result;
-    while (sync_r) {
-        if (sync_r->result == r) {
-            break;
-        }
-        sync_r = sync_r->next;
-    }
-    if (!sync_r) {
-        // Do not find, need to add the result to the list
-        mdns_browse_result_sync_t *new = (mdns_browse_result_sync_t *)mdns_mem_malloc(sizeof(mdns_browse_result_sync_t));
+    return browse && service && browse->state == BROWSE_RUNNING && browse->notifier
+           && mdns_utils_str_case_equal(browse->service, service->service)
+           && mdns_utils_str_case_equal(browse->proto, service->proto);
+}
 
-        if (!new) {
+/**
+ * @brief Check if a running browse matches a service cache with service name, proto, and possible subtype.
+ *        If subtype node is found in cache and `out_subtype` is valid, the subtype node in cache will be passed to it.
+ */
+static bool browse_matches_service_cache_with_subtype(const mdns_browse_t *browse, const mdns_service_cache_t *service, const mdns_cache_subtype_t **out_subtype)
+{
+    const mdns_cache_subtype_t* subtype_node = NULL;
+    if (out_subtype) {
+        *out_subtype = NULL;
+    }
+
+    if (!browse_matches_service_cache(browse, service)) {
+        return false;
+    }
+
+    if (mdns_utils_str_null_or_empty(browse->subtype)) {
+        return service->ptr_present;
+    }
+
+    subtype_node = mdns_priv_cache_service_find_subtype(service, browse->subtype);
+    if (out_subtype) {
+        *out_subtype = subtype_node;
+    }
+    return subtype_node != NULL;
+}
+
+/**
+ * @brief Build and sync a temporary result for a browse from cache.
+ */
+static bool browse_build_and_notify_temp_result(mdns_browse_t *browse, const mdns_cache_entry_t *entry,
+                                                const mdns_service_cache_t *service, const mdns_cache_subtype_t *subtype,
+                                                bool goodbye)
+{
+    mdns_result_t *result = NULL;
+    esp_err_t ret = mdns_priv_service_cache_to_result(entry, service, &result);
+    if (ret != ESP_OK) {
+        return false;
+    }
+
+    if (!mdns_utils_str_null_or_empty(browse->subtype)) {
+        if (subtype) {
+            result->ttl = subtype->ttl;
+        }
+        result->subtype = mdns_mem_strdup(browse->subtype);
+        if (!result->subtype) {
             HOOK_MALLOC_FAILED;
-            return ESP_ERR_NO_MEM;
+            mdns_priv_query_results_free(result);
+            return false;
         }
-        new->result = r;
-        new->next = sync_browse->sync_result;
-        sync_browse->sync_result = new;
     }
-    return ESP_OK;
+
+    result->next = NULL;
+    if (goodbye) {
+        result->ttl = 0;
+    }
+
+    DBG_BROWSE_RESULTS(result, browse);
+    if (browse->notifier) {
+        browse->notifier(result);
+    }
+
+    mdns_priv_query_results_free(result);
+    return true;
 }
+
+static bool browse_need_update(const mdns_browse_t *browse, const mdns_service_cache_t *service,
+                               const mdns_cache_subtype_t *subtype, mdns_cache_record_mask_t records)
+{
+    if (!browse || !service) {
+        return false;
+    }
+
+    // SRV, TXT, A, AAAA changed, notify all browses with identical service and proto.
+    if (records & MDNS_CACHE_RECORD_BROWSE_SHARED) {
+        return true;
+    }
+
+    // Normal PTR update with no subtype, only notify no-subtype browses.
+    if (mdns_utils_str_null_or_empty(browse->subtype)) {
+        return (records & MDNS_CACHE_RECORD_PTR) != 0;
+    }
+
+    // For subtype update, only notify if the subtype in cache is pending sync.
+    if (!(records & MDNS_CACHE_RECORD_SUBTYPE)) {
+        return false;
+    }
+    return subtype && subtype->pending_sync;
+}
+
+bool mdns_priv_browse_update_from_service_cache(const mdns_cache_entry_t *entry, const mdns_service_cache_t *service,
+                                                mdns_cache_record_mask_t records)
+{
+    if (!entry || !service) {
+        return false;
+    }
+
+    bool updated = true;
+
+    for (mdns_browse_t *browse = s_browse; browse; browse = browse->next) {
+        const mdns_cache_subtype_t *subtype = NULL;
+        if (!browse_matches_service_cache_with_subtype(browse, service, &subtype)) {
+            continue;
+        }
+        if (!browse_need_update(browse, service, subtype, records)) {
+            continue;
+        }
+        updated &= browse_build_and_notify_temp_result(browse, entry, service, subtype, false);
+    }
+
+    return updated;
+}
+
+bool mdns_priv_browse_notify_from_service_cache(const mdns_cache_entry_t *entry, const mdns_service_cache_t *service,
+                                                mdns_browse_t *browse)
+{
+    const mdns_cache_subtype_t *subtype = NULL;
+
+    if (!entry || !service || !browse) {
+        return false;
+    }
+
+    if (!browse_matches_service_cache_with_subtype(browse, service, &subtype)) {
+        return true;
+    }
+
+    return browse_build_and_notify_temp_result(browse, entry, service, subtype, false);
+}
+
+bool mdns_priv_browse_notify_ptr_goodbye_from_service_cache(const mdns_cache_entry_t *entry,
+                                                            const mdns_service_cache_t *service,
+                                                            const char *subtype)
+{
+    if (!entry || !service) {
+        return false;
+    }
+
+    bool notified = true;
+
+    for (mdns_browse_t *browse = s_browse; browse; browse = browse->next) {
+        if (!browse_matches_service_cache(browse, service)) {
+            continue;
+        }
+
+        if (!mdns_utils_str_case_equal_nullable(browse->subtype, subtype)) {
+            continue;
+        }
+
+        notified &= browse_build_and_notify_temp_result(browse, entry, service, NULL, true);
+    }
+
+    return notified;
+}
+
 
 /**
- * @brief  Called from parser to add A/AAAA data to search result
- */
-void mdns_priv_browse_result_add_ip(mdns_browse_t *browse, const char *hostname, esp_ip_addr_t *ip,
-                                    mdns_if_t tcpip_if, mdns_ip_protocol_t ip_protocol, uint32_t ttl, mdns_browse_sync_t *out_sync_browse)
-{
-    if (out_sync_browse->browse == NULL) {
-        return;
-    } else {
-        if (out_sync_browse->browse != browse) {
-            return;
-        }
-    }
-    mdns_result_t *r = NULL;
-    mdns_ip_addr_t *r_a = NULL;
-    if (browse) {
-        r = browse->result;
-        while (r) {
-            if (r->ip_protocol == ip_protocol) {
-                // Find the target result in browse result.
-                if (r->esp_netif == mdns_priv_get_esp_netif(tcpip_if) && !mdns_utils_str_null_or_empty(r->hostname) && !strcasecmp(hostname, r->hostname)) {
-                    r_a = r->addr;
-                    // Check if the address has already added in result.
-                    while (r_a) {
-#ifdef CONFIG_LWIP_IPV4
-                        if (r_a->addr.type == ip->type && r_a->addr.type == ESP_IPADDR_TYPE_V4 && r_a->addr.u_addr.ip4.addr == ip->u_addr.ip4.addr) {
-                            break;
-                        }
-#endif
-#ifdef CONFIG_LWIP_IPV6
-                        if (r_a->addr.type == ip->type && r_a->addr.type == ESP_IPADDR_TYPE_V6 && !memcmp(r_a->addr.u_addr.ip6.addr, ip->u_addr.ip6.addr, 16)) {
-                            break;
-                        }
-#endif
-                        r_a = r_a->next;
-                    }
-                    if (!r_a) {
-                        // The current IP is a new one, add it to the link list.
-                        mdns_ip_addr_t *a = NULL;
-                        a = mdns_priv_result_addr_create_ip(ip);
-                        if (!a) {
-                            return;
-                        }
-                        a->next = r->addr;
-                        r->addr = a;
-                        if (r->ttl != ttl) {
-                            if (r->ttl == 0) {
-                                r->ttl = ttl;
-                            } else {
-                                mdns_priv_query_update_result_ttl(r, ttl);
-                            }
-                        }
-                        if (add_browse_result(out_sync_browse, r) != ESP_OK) {
-                            return;
-                        }
-                        break;
-                    }
-                }
-            }
-            r = r->next;
-        }
-    }
-}
-
-static bool is_txt_item_in_list(mdns_txt_item_t txt, uint8_t txt_value_len, mdns_txt_item_t *txt_list, uint8_t *txt_value_len_list, size_t txt_count)
-{
-    for (size_t i = 0; i < txt_count; i++) {
-        if (strcmp(txt.key, txt_list[i].key) == 0) {
-            if (txt_value_len == txt_value_len_list[i] && memcmp(txt.value, txt_list[i].value, txt_value_len) == 0) {
-                return true;
-            } else {
-                // The key value is unique, so there is no need to continue searching.
-                return false;
-            }
-        }
-    }
-    return false;
-}
-
-/**
- * @brief  Called from parser to add TXT data to search result
- */
-void mdns_priv_browse_result_add_txt(mdns_browse_t *browse, const char *instance, const char *service, const char *proto,
-                                     mdns_txt_item_t *txt, uint8_t *txt_value_len, size_t txt_count, mdns_if_t tcpip_if, mdns_ip_protocol_t ip_protocol,
-                                     uint32_t ttl, mdns_browse_sync_t *out_sync_browse)
-{
-    if (out_sync_browse->browse == NULL) {
-        return;
-    } else {
-        if (out_sync_browse->browse != browse) {
-            return;
-        }
-    }
-    mdns_result_t *r = browse->result;
-    while (r) {
-        if (r->esp_netif == mdns_priv_get_esp_netif(tcpip_if) && r->ip_protocol == ip_protocol &&
-                !mdns_utils_str_null_or_empty(r->instance_name) && !strcasecmp(instance, r->instance_name) &&
-                !mdns_utils_str_null_or_empty(r->service_type) && !strcasecmp(service, r->service_type) &&
-                !mdns_utils_str_null_or_empty(r->proto) && !strcasecmp(proto, r->proto)) {
-            bool should_update = false;
-            if (r->txt) {
-                // Check if txt changed
-                if (txt_count != r->txt_count) {
-                    should_update = true;
-                } else {
-                    for (size_t txt_index = 0; txt_index < txt_count; txt_index++) {
-                        if (!is_txt_item_in_list(txt[txt_index], txt_value_len[txt_index], r->txt, r->txt_value_len, r->txt_count)) {
-                            should_update = true;
-                            break;
-                        }
-                    }
-                }
-                // If the result has a previous txt entry, we delete it and re-add.
-                for (size_t i = 0; i < r->txt_count; i++) {
-                    mdns_mem_free((char *)(r->txt[i].key));
-                    mdns_mem_free((char *)(r->txt[i].value));
-                }
-                mdns_mem_free(r->txt);
-                mdns_mem_free(r->txt_value_len);
-            }
-            r->txt = txt;
-            r->txt_value_len = txt_value_len;
-            r->txt_count = txt_count;
-            if (r->ttl != ttl) {
-                uint32_t previous_ttl = r->ttl;
-                if (r->ttl == 0) {
-                    r->ttl = ttl;
-                } else {
-                    mdns_priv_query_update_result_ttl(r, ttl);
-                }
-                if (previous_ttl != r->ttl) {
-                    should_update = true;
-                }
-            }
-            if (should_update) {
-                if (add_browse_result(out_sync_browse, r) != ESP_OK) {
-                    return;
-                }
-            }
-            return;
-        }
-        r = r->next;
-    }
-    r = (mdns_result_t *)mdns_mem_malloc(sizeof(mdns_result_t));
-    if (!r) {
-        HOOK_MALLOC_FAILED;
-        goto free_txt;
-    }
-    memset(r, 0, sizeof(mdns_result_t));
-    r->instance_name = mdns_mem_strdup(instance);
-    r->service_type = mdns_mem_strdup(service);
-    r->proto = mdns_mem_strdup(proto);
-    if (!r->instance_name || !r->service_type || !r->proto) {
-        mdns_mem_free(r->instance_name);
-        mdns_mem_free(r->service_type);
-        mdns_mem_free(r->proto);
-        mdns_mem_free(r);
-        return;
-    }
-    r->txt = txt;
-    r->txt_value_len = txt_value_len;
-    r->txt_count = txt_count;
-    r->esp_netif = mdns_priv_get_esp_netif(tcpip_if);
-    r->ip_protocol = ip_protocol;
-    r->ttl = ttl;
-    r->next = browse->result;
-    browse->result = r;
-    add_browse_result(out_sync_browse, r);
-    return;
-
-free_txt:
-    for (size_t i = 0; i < txt_count; i++) {
-        mdns_mem_free((char *)(txt[i].key));
-        mdns_mem_free((char *)(txt[i].value));
-    }
-    mdns_mem_free(txt);
-    mdns_mem_free(txt_value_len);
-    return;
-}
-
-static esp_err_t copy_address_in_previous_result(mdns_result_t *result_list, mdns_result_t *r)
-{
-    while (result_list) {
-        if (!mdns_utils_str_null_or_empty(result_list->hostname) && !mdns_utils_str_null_or_empty(r->hostname) && !strcasecmp(result_list->hostname, r->hostname) &&
-                result_list->ip_protocol == r->ip_protocol && result_list->addr && !r->addr) {
-            // If there is a same hostname in previous result, we need to copy the address here.
-            r->addr = mdns_utils_copy_address_list(result_list->addr);
-            if (!r->addr) {
-                return ESP_ERR_NO_MEM;
-            }
-            break;
-        } else {
-            result_list = result_list->next;
-        }
-    }
-    return ESP_OK;
-}
-
-/**
- * @brief  Called from parser to add SRV data to search result
- */
-void mdns_priv_browse_result_add_srv(mdns_browse_t *browse, const char *hostname, const char *instance, const char *service, const char *proto,
-                                     uint16_t port, mdns_if_t tcpip_if, mdns_ip_protocol_t ip_protocol, uint32_t ttl, mdns_browse_sync_t *out_sync_browse)
-{
-    if (out_sync_browse->browse == NULL) {
-        return;
-    } else {
-        if (out_sync_browse->browse != browse) {
-            return;
-        }
-    }
-    mdns_result_t *r = browse->result;
-    while (r) {
-        if (r->esp_netif == mdns_priv_get_esp_netif(tcpip_if) && r->ip_protocol == ip_protocol &&
-                !mdns_utils_str_null_or_empty(r->instance_name) && !strcasecmp(instance, r->instance_name) &&
-                !mdns_utils_str_null_or_empty(r->service_type) && !strcasecmp(service, r->service_type) &&
-                !mdns_utils_str_null_or_empty(r->proto) && !strcasecmp(proto, r->proto)) {
-            if (mdns_utils_str_null_or_empty(r->hostname) || strcasecmp(hostname, r->hostname)) {
-                r->hostname = mdns_mem_strdup(hostname);
-                r->port = port;
-                if (!r->hostname) {
-                    HOOK_MALLOC_FAILED;
-                    return;
-                }
-                if (!r->addr) {
-                    esp_err_t err = copy_address_in_previous_result(browse->result, r);
-                    if (err == ESP_ERR_NO_MEM) {
-                        return;
-                    }
-                }
-                if (add_browse_result(out_sync_browse, r) != ESP_OK) {
-                    return;
-                }
-            }
-            if (r->ttl != ttl) {
-                uint32_t previous_ttl = r->ttl;
-                if (r->ttl == 0) {
-                    r->ttl = ttl;
-                } else {
-                    mdns_priv_query_update_result_ttl(r, ttl);
-                }
-                if (previous_ttl != r->ttl) {
-                    if (add_browse_result(out_sync_browse, r) != ESP_OK) {
-                        return;
-                    }
-                }
-            }
-            return;
-        }
-        r = r->next;
-    }
-    r = (mdns_result_t *)mdns_mem_malloc(sizeof(mdns_result_t));
-    if (!r) {
-        HOOK_MALLOC_FAILED;
-        return;
-    }
-
-    memset(r, 0, sizeof(mdns_result_t));
-    r->hostname = mdns_mem_strdup(hostname);
-    r->instance_name = mdns_mem_strdup(instance);
-    r->service_type = mdns_mem_strdup(service);
-    r->proto = mdns_mem_strdup(proto);
-    if (!r->hostname || !r->instance_name || !r->service_type || !r->proto) {
-        HOOK_MALLOC_FAILED;
-        mdns_mem_free(r->hostname);
-        mdns_mem_free(r->instance_name);
-        mdns_mem_free(r->service_type);
-        mdns_mem_free(r->proto);
-        mdns_mem_free(r);
-        return;
-    }
-    r->port = port;
-    r->esp_netif = mdns_priv_get_esp_netif(tcpip_if);
-    r->ip_protocol = ip_protocol;
-    r->ttl = ttl;
-    r->next = browse->result;
-    browse->result = r;
-    add_browse_result(out_sync_browse, r);
-}
-
-/**
- * @brief  Browse sync result
- */
-esp_err_t mdns_priv_browse_sync(mdns_browse_sync_t *browse_sync)
-{
-    mdns_action_t *action = NULL;
-
-    action = (mdns_action_t *)mdns_mem_malloc(sizeof(mdns_action_t));
-    if (!action) {
-        HOOK_MALLOC_FAILED;
-        return ESP_ERR_NO_MEM;
-    }
-
-    action->type = ACTION_BROWSE_SYNC;
-    action->data.browse_sync.browse_sync = browse_sync;
-    if (!mdns_priv_queue_action(action)) {
-        mdns_mem_free(action);
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
-
-/**
- * @defgroup MDNS_PUBCLIC_API
+ * @defgroup MDNS_PUBLIC_API
  */
 mdns_browse_t *mdns_browse_new(const char *service, const char *proto, mdns_browse_notify_t notifier)
+{
+    return mdns_browse_new_with_subtype(service, proto, NULL, notifier);
+}
+
+mdns_browse_t *mdns_browse_new_with_subtype(const char *service, const char *proto, const char *subtype, mdns_browse_notify_t notifier)
 {
     mdns_browse_t *browse = NULL;
 
@@ -622,20 +460,48 @@ mdns_browse_t *mdns_browse_new(const char *service, const char *proto, mdns_brow
         return NULL;
     }
 
-    browse = browse_init(service, proto, notifier);
+    // Subtype identifier length limit defined in RFC 6763 Section 7.2
+    if (subtype && strlen(subtype) > MDNS_SUBTYPE_MAX_LEN) {
+        ESP_LOGE(TAG, "Subtype string length must not exceed %d bytes", MDNS_SUBTYPE_MAX_LEN);
+        return NULL;
+    }
+
+    browse = browse_init(service, proto, subtype, notifier);
     if (!browse) {
         return NULL;
     }
 
-    if (send_browse_action(ACTION_BROWSE_ADD, browse)) {
-        browse_item_free(browse);
-        return NULL;
+    mdns_priv_service_lock();
+    // Check if the browse already exists before sending action
+    if (get_non_off_browse_item(service, proto, subtype)) {
+        bool has_subtype = !mdns_utils_str_null_or_empty(subtype);
+        ESP_LOGW(TAG, "Browse already exists: %s%s%s.%s", has_subtype ? subtype : "",
+                 has_subtype ? "._sub." : "", browse->service, browse->proto);
+        goto error;
     }
 
+    if (send_browse_action(ACTION_BROWSE_START, browse) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to send browse start action");
+        goto error;
+    }
+
+    browse->next = s_browse;
+    s_browse = browse;
+    mdns_priv_service_unlock();
     return browse;
+
+error:
+    browse_item_free(browse);
+    mdns_priv_service_unlock();
+    return NULL;
 }
 
 esp_err_t mdns_browse_delete(const char *service, const char *proto)
+{
+    return mdns_browse_delete_with_subtype(service, proto, NULL);
+}
+
+esp_err_t mdns_browse_delete_with_subtype(const char *service, const char *proto, const char *subtype)
 {
     mdns_browse_t *browse = NULL;
 
@@ -643,14 +509,28 @@ esp_err_t mdns_browse_delete(const char *service, const char *proto)
         return ESP_FAIL;
     }
 
-    browse = browse_init(service, proto, NULL);
+    // Subtype identifier length limit defined in RFC 6763 Section 7.2
+    if (subtype && strlen(subtype) > MDNS_SUBTYPE_MAX_LEN) {
+        ESP_LOGE(TAG, "Subtype string length must not exceed 63 bytes");
+        return ESP_FAIL;
+    }
+
+    mdns_priv_service_lock();
+    browse = get_non_off_browse_item(service, proto, subtype);
     if (!browse) {
+        mdns_priv_service_unlock();
+        return ESP_FAIL;
+    }
+
+    mdns_browse_state_t prev_state = browse->state;
+    browse->state = BROWSE_OFF;
+
+    if (send_browse_action(ACTION_BROWSE_END, browse) != ESP_OK) {
+        browse->state = prev_state;
+        mdns_priv_service_unlock();
         return ESP_ERR_NO_MEM;
     }
 
-    if (send_browse_action(ACTION_BROWSE_END, browse)) {
-        browse_item_free(browse);
-        return ESP_ERR_NO_MEM;
-    }
+    mdns_priv_service_unlock();
     return ESP_OK;
 }

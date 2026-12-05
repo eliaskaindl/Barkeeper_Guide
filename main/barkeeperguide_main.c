@@ -11,7 +11,7 @@
 #include "webserver.h"
 #include "captive_portal.h"
 
-#define USE_SCALE 0
+#define USE_SCALE 1
 
 typedef enum
 {
@@ -328,6 +328,16 @@ void app_main(void)
             handle_state_wait_remove();
             break;
         }
+
+        // --- TEMPORÄRE KALIBRIERUNGSAUSGABE (nach Test wieder entfernen) ---
+        static int scale_print_cnt = 0;
+        if (++scale_print_cnt >= 50) // 50 x 10 ms = alle 0,5 Sekunden
+        {
+            scale_print_cnt = 0;
+            printf("Waage Test -> %.2f g (Web-Wert: %.2f g)\n",
+                   scale_get_weight_gram(), web_current_weight);
+        }
+        // ------------------------------------------------------------------
 
         // Gibt FreeRTOS die nötige Luft, um den Webserver-Task nicht abzuwürgen
         vTaskDelay(pdMS_TO_TICKS(10));

@@ -34,6 +34,7 @@ void mdns_priv_query_results_free(mdns_result_t *results)
         mdns_mem_free((char *)(r->instance_name));
         mdns_mem_free((char *)(r->service_type));
         mdns_mem_free((char *)(r->proto));
+        mdns_mem_free((char *)(r->subtype));
 
         for (size_t i = 0; i < r->txt_count; i++) {
             mdns_mem_free((char *)(r->txt[i].key));
@@ -192,6 +193,22 @@ void mdns_priv_query_start_stop(void)
     mdns_priv_service_unlock();
 }
 
+void mdns_priv_search_once_free(mdns_search_once_t *search)
+{
+    if (!search) {
+        return;
+    }
+    queueDetach(mdns_search_once_t, s_search_once, search);
+    mdns_mem_free(search->instance);
+    mdns_mem_free(search->service);
+    mdns_mem_free(search->proto);
+    vSemaphoreDelete(search->done_semaphore);
+    if (search->result) {
+        mdns_priv_query_results_free(search->result);
+    }
+    mdns_mem_free(search);
+}
+
 void mdns_priv_query_free(void)
 {
     while (s_search_once) {
@@ -330,6 +347,7 @@ static mdns_tx_packet_t *create_search_packet(mdns_search_once_t *search, mdns_i
     q->service = search->service;
     q->proto = search->proto;
     q->domain = MDNS_UTILS_DEFAULT_DOMAIN;
+    q->subtype = search->subtype;
     q->own_dynamic_memory = false;
 
     // Multi-label service names (e.g. "_services._dns-sd") need splitting into
@@ -557,8 +575,8 @@ void mdns_priv_query_result_add_txt(mdns_search_once_t *search, mdns_txt_item_t 
         r->next = search->result;
         search->result = r;
         search->num_results++;
+        return;
     }
-    return;
 
 free_txt:
     for (size_t i = 0; i < txt_count; i++) {

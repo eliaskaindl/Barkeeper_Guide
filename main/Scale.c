@@ -1,162 +1,153 @@
 #include "Scale.h"
-#include "driver/gpio.h"
+#include "esp_adc/adc_oneshot.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "rom/ets_sys.h" // Für ets_delay_us (Mikrosekunden-Pausen)
+#include "rom/ets_sys.h"
+#include <stdio.h>
+#include "driver/gpio.h"
+#include <stdarg.h>
+#include "esp_log.h"
 
-#define SERIAL_CLOCK_PIN 1
-#define DATA_PIN 0
+void __real_esp_log_writev(esp_log_level_t level, const char *tag, const char *format, va_list args);
 
-// gemessener Nullpunkt (Tara)
-// const long WAAGE_NULLPUNKT = 495300;
+void __wrap_esp_log_writev(esp_log_level_t level, const char *tag, const char *format, va_list args)
+{
+    __real_esp_log_writev(level, tag, format, args);
+}
 
-// Kalibrierungsfaktor
-const float SCALE_FACTOR = 1047;
+// =========================================================================
+// HARDWARE & KALIBRIERUNGS-KONFIGURATION (ESP32-C3)
+// =========================================================================
+// ADC1 Kanäle am ESP32-C3:
+// GPIO 0 -> ADC_CHANNEL_0
+// GPIO 1 -> ADC_CHANNEL_1
+// GPIO 2 -> ADC_CHANNEL_2
+// GPIO 3 -> ADC_CHANNEL_3
+// GPIO 4 -> ADC_CHANNEL_4
+#define SCALE_ADC_UNIT ADC_UNIT_1
+#define SCALE_ADC_CHANNEL ADC_CHANNEL_3 // Signal 'amp_out' an U14 Pin 5 (IO3)
 
+// Anzahl der Einzelmessungen pro Lesevorgang (Oversampling gegen Rauschen)
+#define OVERSAMPLING_SAMPLES 128
+
+// Kalibrierungsfaktor (ADC-Rohwert-Änderung pro Gramm):
+// - Aktuelle Wägezelle (ca. 1.56 mV/g): Startwert ~ 2.08f
+// - 5-kg-Wägezelle (ca. 0.31 mV/g):     Startwert ~ 0.42f
+const float SCALE_FACTOR = 2.236f;
+// =========================================================================
+
+static adc_oneshot_unit_handle_t adc1_handle = NULL;
 long dynamic_point_zero = 0;
 
 void init_scale()
 {
-    // Clock-Pin als Ausgang (Senden)
-    gpio_config_t clock_config = {
-        .intr_type = GPIO_INTR_DISABLE,
-        .mode = GPIO_MODE_OUTPUT,
-        .pin_bit_mask = (1ULL << SERIAL_CLOCK_PIN),
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
+    // 1. ADC1 Unit initialisieren
+    adc_oneshot_unit_init_cfg_t init_config = {
+        .unit_id = SCALE_ADC_UNIT,
+        .ulp_mode = ADC_ULP_MODE_DISABLE,
     };
-    gpio_config(&clock_config);
+    ESP_ERROR_CHECK(adc_oneshot_new_unit(&init_config, &adc1_handle));
 
-    // Data-Pin als Eingang (Empfangen)
-    gpio_config_t data_config = {
-        .intr_type = GPIO_INTR_DISABLE,
-        .mode = GPIO_MODE_INPUT,
-        .pin_bit_mask = (1ULL << DATA_PIN),
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
+    // 2. ADC-Kanal konfigurieren (12 Bit Auflösung, 12 dB Dämpfung für vollen Spannungsbereich)
+    adc_oneshot_chan_cfg_t config = {
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+        .atten = ADC_ATTEN_DB_12,
     };
-    gpio_config(&data_config);
+    ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, SCALE_ADC_CHANNEL, &config));
 
-    // HX711 in Grundzustand versetzen
-    gpio_set_level(SERIAL_CLOCK_PIN, 0);
+    printf("Analog-Waage (ADC1 Kanal %d) erfolgreich initialisiert.\n", SCALE_ADC_CHANNEL);
 }
 
 int32_t scale_read_raw()
 {
-    int32_t counter = 0;
-
-    // 1. Warten, bis der HX711 bereit ist (Data-Pin geht auf LOW)
-    // OPTIMIERUNG: Extrem schneller Timeout in Mikrosekunden statt Millisekunden!
-    uint32_t timeout = 50000; // 50.000 Durchläufe
-    while (gpio_get_level(DATA_PIN) && timeout > 0)
+    if (adc1_handle == NULL)
     {
-        ets_delay_us(1); // Nur 1 Mikrosekunde warten, nicht 1 Millisekunde!
-        timeout--;
+        return 0; // Fehler: init_scale() wurde nicht aufgerufen
     }
 
-    if (timeout == 0)
-        return 0; // Fehler: Waage nicht angeschlossen
+    int64_t sum = 0;
+    int valid_samples = 0;
+    int raw_sample = 0;
 
-    // 2. Die 24 Bit Daten auslesen
-    for (uint8_t i = 0; i < 24; i++)
+    // Oversampling: 128 schnelle ADC-Messungen mitteln, um Rauschen zu unterdrücken
+    for (int i = 0; i < OVERSAMPLING_SAMPLES; i++)
     {
-        gpio_set_level(SERIAL_CLOCK_PIN, 1);
-        ets_delay_us(1); // 1 Mikrosekunde warten
-        counter = counter << 1;
-        gpio_set_level(SERIAL_CLOCK_PIN, 0);
-        ets_delay_us(1);
-
-        if (gpio_get_level(DATA_PIN)) // schaut nach ob auf der Datenleitung eine 1 oder eine 0 ist
+        if (adc_oneshot_read(adc1_handle, SCALE_ADC_CHANNEL, &raw_sample) == ESP_OK)
         {
-            counter++;
+            sum += raw_sample;
+            valid_samples++;
         }
+        ets_delay_us(50); // Kurze Pause (50 us) zwischen den Samples für bessere Störunterdrückung
     }
 
-    // 3. Den 25. Taktimpuls senden (Standard für Kanal A, Verstärkung 128)
-    gpio_set_level(SERIAL_CLOCK_PIN, 1);
-    ets_delay_us(1);
-    gpio_set_level(SERIAL_CLOCK_PIN, 0);
-    ets_delay_us(1);
-
-    // 4. Den 24-Bit Wert in einen echten 32-Bit Integer (mit Vorzeichen) umwandeln
-    if (counter & 0x800000) // wenn vorzeichen negativ ist (24-Bit = 1)
+    if (valid_samples == 0)
     {
-        counter |= 0xFF000000; // Zweierkomplement
+        return 0;
     }
 
-    // SICHERHEITS-ANCHOR: Pin vor dem Verlassen der Funktion IMMER auf 0!
-    gpio_set_level(SERIAL_CLOCK_PIN, 0);
-    return counter;
+    return (int32_t)(sum / valid_samples);
 }
 
 void scale_auto_tara()
 {
     printf("Kalibrierung läuft... Bitte Waage nicht berühren!\n");
-    long sum = 0;
-    int valid_measurment = 0;
+    int64_t sum = 0;
+    int valid_measurement = 0;
 
-    // 20 Mal versuchen einen Wert zu holen
     for (int i = 0; i < 20; i++)
     {
-        long raw_value = scale_read_raw();
-
-        // NUR echte Werte zulassen, keine Systemfehler (0) beim Booten! (Wägezelle 2)
-        if (raw_value != 0)
+        int32_t raw_value = scale_read_raw();
+        if (raw_value > 0)
         {
             sum += raw_value;
-            valid_measurment++;
+            valid_measurement++;
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    if (valid_measurment > 0)
+    if (valid_measurement > 0)
     {
-        dynamic_point_zero = sum / valid_measurment;
+        dynamic_point_zero = (long)(sum / valid_measurement);
     }
     else
     {
-        // Falls gar nichts ging (z.B. Kabel ab), einen Standard-Nullpunkt nehmen
         dynamic_point_zero = 0;
     }
 
-    printf("Waage erfolgreich genullt auf aktuellen Wert: %ld\n", dynamic_point_zero);
+    printf("Waage erfolgreich genullt auf ADC-Wert: %ld\n", dynamic_point_zero);
 }
 
-// Berechnungsfunktion
-// Liest 10 Werte, bildet den Mittelwert, zieht Tara ab und rechnet in Gramm um
 float scale_get_weight_gram()
 {
-    long sum = 0;
-    int valid_measurment = 0;
+    int64_t sum = 0;
+    int valid_measurement = 0;
 
+    // 5 gemittelte Blöcke (insgesamt 5 x 128 = 640 ADC-Messungen)
     for (int i = 0; i < 5; i++)
     {
-        long raw_value = scale_read_raw();
-        if (raw_value != 0)
+        int32_t raw_value = scale_read_raw();
+        if (raw_value > 0)
         {
             sum += raw_value;
-            valid_measurment++;
+            valid_measurement++;
         }
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(5));
     }
 
-    if (valid_measurment == 0)
-        return 0.0;
+    if (valid_measurement == 0)
+    {
+        return 0.0f;
+    }
 
-    long averaged_raw_value = sum / valid_measurment;
-
+    long averaged_raw_value = (long)(sum / valid_measurement);
     long difference = averaged_raw_value - dynamic_point_zero;
-
-    // HINWEIS: Falls der Wert beim Drücken negativ wird,
-    // multipliziert man die Differenz einfach mit -1
-    // long difference = (averaged_raw_value - dynamic_point_zero) * -1;
 
     float weight_g = (float)difference / SCALE_FACTOR;
 
-    // Kleiner Stabilisierungs-Filter (Totzone für die perfekte Optik)
-    if (weight_g > -1.0 && weight_g < 1.0)
+    // Stabilisierungs-Filter (Totzone um 0 g für ruhige Anzeige)
+    if (weight_g > -1.0f && weight_g < 1.0f)
     {
-        weight_g = 0.0;
+        weight_g = 0.0f;
     }
 
     return weight_g;
@@ -165,28 +156,43 @@ float scale_get_weight_gram()
 void scale_tara()
 {
     printf("Waage wird tariert... Bitte nicht berühren!\n");
-    long sum = 0;             // alle gültigen Messwerte sammeln
-    int valid_measurment = 0; // wie viele echte Werte da sind
+    int64_t sum = 0;
+    int valid_measurement = 0;
 
-    // 10-mal schnell hintereinander messen für einen stabilen neuen Nullpunkt
     for (int i = 0; i < 10; i++)
     {
-        long raw_value = scale_read_raw();
-        if (raw_value != 0) // Sicherheitscheck
+        int32_t raw_value = scale_read_raw();
+        if (raw_value > 0)
         {
             sum += raw_value;
-            valid_measurment++;
+            valid_measurement++;
         }
-        vTaskDelay(pdMS_TO_TICKS(40)); // Etwas schnelleres Delay für die manuelle Tara
+        vTaskDelay(pdMS_TO_TICKS(20));
     }
 
-    if (valid_measurment > 0)
+    if (valid_measurement > 0)
     {
-        dynamic_point_zero = sum / valid_measurment; // neuer Durchschnitt = neuer Tara wert
-        printf("Neu tariert auf Wert: %ld\n", dynamic_point_zero);
+        dynamic_point_zero = (long)(sum / valid_measurement);
+        printf("Neu tariert auf ADC-Wert: %ld\n", dynamic_point_zero);
     }
     else
     {
         printf("Fehler: Tarieren fehlgeschlagen (keine stabilen Werte).\n");
     }
+}
+
+void scale_debug_print_all_adc()
+{
+    adc_oneshot_chan_cfg_t cfg = {
+        .bitwidth = ADC_BITWIDTH_DEFAULT,
+        .atten = ADC_ATTEN_DB_12,
+    };
+    int raw[5] = {0};
+    for (int ch = 0; ch < 5; ch++)
+    {
+        adc_oneshot_config_channel(adc1_handle, (adc_channel_t)ch, &cfg);
+        adc_oneshot_read(adc1_handle, (adc_channel_t)ch, &raw[ch]);
+    }
+    printf("ADC-Scan -> IO0:%d | IO1:%d | IO2:%d | IO3:%d | IO4:%d\n",
+           raw[0], raw[1], raw[2], raw[3], raw[4]);
 }
