@@ -86,6 +86,23 @@ static const char *HTML_TOP =
     "  renderPlanner();"
     "}"
     ""
+    "function updateCart(id, delta) {"
+    "  cart[id] += delta;"
+    "  if(cart[id] < 0) cart[id] = 0;"
+    "  renderPlanner();"
+    "}"
+    ""
+    "function toggleCheck(item) {"
+    "  checkedItems[item] = !checkedItems[item];"
+    "  renderPlanner();"
+    "}"
+    ""
+    "function clearCart() {"
+    "  Object.keys(cart).forEach(id => cart[id] = 0);"
+    "  checkedItems = {};"
+    "  renderPlanner();"
+    "}"
+    ""
     "function exportList() {"
     "  let exportData = {};"
     "  recipes.forEach(r => {"
@@ -221,7 +238,7 @@ static const char *HTML_TOP =
 
 static const char *HTML_BOTTOM =
     "</div>"
-    "<button class='btn btn-outline btn-large' style='width:100%; margin-top:10px;' onclick='togglePlanner()'>Party-Planer oeffnen</button>"
+    "<button class='btn btn-outline btn-large' style='width:100%; margin-top:10px;' onclick='togglePlanner()'>Party-Planer öffnen</button>"
     "</div>"
     "<div id='ice_screen' class='screen'>"
     "<h2 style='margin-bottom:30px; font-weight:400;'>Eis ins Glas?</h2>"
@@ -231,7 +248,10 @@ static const char *HTML_BOTTOM =
     "</div></div>"
     "<div id='status_screen' class='screen'><div id='status_text'></div></div>"
     "<div id='planner_screen' class='screen'>"
-    "<button class='btn btn-outline' style='width:100%; margin-bottom:20px;' onclick='togglePlanner()'>Zurueck zum Menue</button>"
+    "<div style='display:flex; gap:10px; margin-bottom:20px;'>"
+    "<button class='btn btn-outline' style='flex:1;' onclick='togglePlanner()'>Zurück zum Menü</button>"
+    "<button class='btn' style='background:transparent; border:1px solid #e74c3c; color:#e74c3c; padding:15px 14px;' onclick='clearCart()'>Alle löschen</button>"
+    "</div>"
     "<div id='planner_drinks'></div>"
     "<div id='planner_summary' class='cart-summary'></div>"
     "</div>"
@@ -242,7 +262,7 @@ static const char *HTML_BOTTOM =
 // Liefert die gesamte Rezeptdatenbank als maschinenlesbares JSON
 static esp_err_t api_recipes_get_handler(httpd_req_t *req)
 {
-    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
 
     // Array öffnen
     httpd_resp_send_chunk(req, "[", 1);
@@ -289,6 +309,7 @@ static esp_err_t cancel_get_handler(httpd_req_t *req)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
     // 1. Statischen Kopfbereich senden
     httpd_resp_send_chunk(req, HTML_TOP, HTTPD_RESP_USE_STRLEN);
 
@@ -352,7 +373,7 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     char json[250];
     snprintf(json, sizeof(json), "{\"st\":%d, \"dn\":\"%s\", \"in\":\"%s\", \"cw\":%.1f, \"tw\":%.1f}",
              aktueller_status, web_drink_name, web_ing_name, web_current_weight, web_target_weight);
-    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
