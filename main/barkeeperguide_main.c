@@ -15,6 +15,7 @@
 #include "esp_wifi.h"
 
 #define USE_SCALE 1
+#define MAX_GLASS_VOLUME 300.0f
 
 typedef enum
 {
@@ -24,7 +25,8 @@ typedef enum
     STATE_ICE_OPTION = 3,
     STATE_POURING = 4,
     STATE_FINISHED = 5,
-    STATE_WAIT_REMOVE = 6
+    STATE_WAIT_REMOVE = 6,
+    STATE_ADD_ICE = 7
 } AppState;
 
 AppState current_state = STATE_START;
@@ -32,6 +34,7 @@ int selected_drink_idx = 0;
 int current_ingredient_idx = 0;
 int stable_measurements = 0;
 bool force_skip_ingredient = false;
+bool use_ice = false;
 float fake_weight = 0.0f;
 float recipe_scale_factor = 1.0f;
 extern volatile int cancel_requested;
@@ -61,6 +64,9 @@ void handle_state_menu(void)
         selected_drink_idx = bestellter_drink - 1;
         bestellter_drink = 0;
         eis_auswahl = 0;
+        use_ice = false;
+        recipe_scale_factor = 1.0f;
+        current_ingredient_idx = 0;
         current_state = STATE_ICE_OPTION;
     }
 }
@@ -72,12 +78,14 @@ void handle_state_ice_option(void)
         if (eis_auswahl == 1)
         {
             recipe_scale_factor = 1.0f;
+            use_ice = false;
             printf("Option 'Ohne Eis' gewaehlt (Faktor 1.0).\n");
         }
         else if (eis_auswahl == 2)
         {
-            recipe_scale_factor = 0.8f;
-            printf("Option 'Mit Eis' gewaehlt (Faktor 0.8).\n");
+            recipe_scale_factor = 1.0f; // Wird nach dem Eis-Wiegen dynamisch berechnet
+            use_ice = true;
+            printf("Option 'Mit Eis' gewaehlt.\n");
         }
 
         eis_auswahl = 0;
@@ -106,12 +114,21 @@ void handle_state_place_glass(void)
                 printf("Glas stabil erkannt (%.1fg)! Tariere...\n", weight);
 
                 scale_tara();
-                printf("Tariert! Starte Mix-Vorgang...\n");
 
                 current_ingredient_idx = 0;
                 stable_measurements = 0;
                 force_skip_ingredient = false;
-                current_state = STATE_POURING;
+
+                if (use_ice)
+                {
+                    printf("Glas tariert! Warte auf Eis...\n");
+                    current_state = STATE_ADD_ICE;
+                }
+                else
+                {
+                    printf("Tariert! Starte Mix-Vorgang...\n");
+                    current_state = STATE_POURING;
+                }
             }
         }
         else
@@ -131,16 +148,99 @@ void handle_state_place_glass(void)
 
     if (sim_wait_counter > 200 || skip_requested == 1)
     {
-        printf("SIMULATION: Glas fiktiv erkannt! Starte Mix-Vorgang...\n");
+        printf("SIMULATION: Glas fiktiv erkannt!\n");
         fake_weight = 0.0f;
         current_ingredient_idx = 0;
         stable_measurements = 0;
-        current_state = STATE_POURING;
-
+        force_skip_ingredient = false;
         skip_requested = 0;
         sim_wait_counter = 0;
+
+        current_state = use_ice ? STATE_ADD_ICE : STATE_POURING;
     }
 #endif
+}
+
+void handle_state_add_ice(void)
+{
+#if USE_SCALE == 1
+    // Live-Gewicht des Eises ans Handy senden; Tarieren erfolgt erst nach Button-Klick
+    float weight = scale_get_weight_gram();
+    web_current_weight = weight;
+#else
+    web_current_weight = fake_weight;
+#endif
+}
+
+static void confirm_ice_and_calculate_factor(void)
+{
+    float ice_weight = 0.0f;
+
+#if USE_SCALE == 1
+    // Aktiv mehrfach messen, damit Median- und EMA-Filter das finale Eisgewicht erreichen
+    for (int i = 0; i < 25; i++)
+    {
+        ice_weight = scale_get_weight_gram();
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+#else
+    ice_weight = fake_weight;
+#endif
+
+    if (ice_weight < 0.0f)
+    {
+        ice_weight = 0.0f;
+    }
+
+    Drink *current_drink = &drinks[selected_drink_idx];
+    float total_recipe_weight = 0.0f;
+
+    for (int i = 0; i < current_drink->num_ingredients; i++)
+    {
+        if (current_drink->ingredients[i].target_weight > 0.0f)
+        {
+            total_recipe_weight += current_drink->ingredients[i].target_weight;
+        }
+    }
+
+    float available_space = MAX_GLASS_VOLUME - (ice_weight * 1.1f); // 1.1 wegen Eis-Verdraengung (1 / 0.917)
+
+    if (total_recipe_weight <= 0.0f)
+    {
+        recipe_scale_factor = 1.0f;
+    }
+    else if (available_space <= 0.0f)
+    {
+        recipe_scale_factor = 0.1f; // Schutz gegen negativen Zielwert bei randvollem Eisglas
+    }
+    else
+    {
+        recipe_scale_factor = available_space / total_recipe_weight;
+        if (recipe_scale_factor > 1.0f)
+        {
+            recipe_scale_factor = 1.0f;
+        }
+        if (recipe_scale_factor < 0.1f)
+        {
+            recipe_scale_factor = 0.1f;
+        }
+    }
+
+    printf("Eis: %.1fg | Rezept-Normal: %.1fg | Frei: %.1fg | Neuer Faktor: %.2f\n",
+           ice_weight, total_recipe_weight, available_space, recipe_scale_factor);
+
+#if USE_SCALE == 1
+    scale_tara(); // Glas + Eis gemeinsam auf 0.0 g nullen
+#else
+    fake_weight = 0.0f;
+#endif
+
+    current_ingredient_idx = 0;
+    stable_measurements = 0;
+    force_skip_ingredient = false;
+    fake_weight = 0.0f;
+    skip_requested = 0; // Verhindert, dass ein Doppelklick waehrend scale_tara() Zutat 1 ueberspringt
+    current_state = STATE_POURING;
 }
 
 void handle_state_pouring(void)
@@ -234,6 +334,8 @@ void handle_state_wait_remove(void)
             vTaskDelay(pdMS_TO_TICKS(1500));
 
             scale_tara(); // Waage wieder fuer den naechsten Kunden auf 0.0 g nullen
+            use_ice = false;
+            recipe_scale_factor = 1.0f;
             current_ingredient_idx = 0;
             current_state = STATE_MENU;
         }
@@ -255,6 +357,8 @@ void handle_state_wait_remove(void)
         sim_remove_counter = 0;
         eis_auswahl = 0;
         bestellter_drink = 0;
+        use_ice = false;
+        recipe_scale_factor = 1.0f;
         current_ingredient_idx = 0;
 
         current_state = STATE_MENU;
@@ -279,7 +383,7 @@ void app_main(void)
         snprintf(web_ing_name, sizeof(web_ing_name), "%s", drinks[selected_drink_idx].ingredients[current_ingredient_idx].name);
         web_target_weight = drinks[selected_drink_idx].ingredients[current_ingredient_idx].target_weight * recipe_scale_factor;
 
-        // Skip-Logik für Web-Interface (funktioniert jetzt sowohl mit Waage als auch in Simulation)
+        // Skip-Logik fuer Web-Interface (funktioniert sowohl mit Waage als auch in Simulation)
         if (skip_requested == 1)
         {
             skip_requested = 0;
@@ -288,10 +392,16 @@ void app_main(void)
 #if USE_SCALE == 1
                 scale_tara();
 #endif
-                current_state = STATE_POURING;
                 current_ingredient_idx = 0;
                 stable_measurements = 0;
+                force_skip_ingredient = false;
                 fake_weight = 0.0f;
+                skip_requested = 0;
+                current_state = use_ice ? STATE_ADD_ICE : STATE_POURING;
+            }
+            else if (current_state == STATE_ADD_ICE)
+            {
+                confirm_ice_and_calculate_factor();
             }
             else if (current_state == STATE_POURING)
             {
@@ -310,9 +420,11 @@ void app_main(void)
 #if USE_SCALE == 1
                 scale_tara();
 #endif
-                current_state = STATE_MENU;
+                use_ice = false;
+                recipe_scale_factor = 1.0f;
                 current_ingredient_idx = 0;
                 fake_weight = 0.0f;
+                current_state = STATE_MENU;
             }
         }
 
@@ -323,6 +435,7 @@ void app_main(void)
             printf("NOT-AUS: Vorgang durch Web-Interface abgebrochen!\n");
 
             clear_led();
+            use_ice = false;
             recipe_scale_factor = 1.0f;
             fake_weight = 0.0f;
             current_ingredient_idx = 0;
@@ -350,6 +463,9 @@ void app_main(void)
             break;
         case STATE_ICE_OPTION:
             handle_state_ice_option();
+            break;
+        case STATE_ADD_ICE:
+            handle_state_add_ice();
             break;
         case STATE_POURING:
             handle_state_pouring();
