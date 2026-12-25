@@ -158,7 +158,7 @@ float scale_get_weight_gram()
         med_idx = (med_idx + 1) % 5;
         float clean_weight = get_median5();
 
-        // Schnelles Nachziehen bei Glas aufstellen/abnehmen (> 18 g), sonst starke Glättung
+        // Adaptiver Tiefpass: Schnelles Nachziehen bei Glas aufstellen/abnehmen (> 18 g), sonst starke Glättung
         if (fabsf(clean_weight - filtered_weight) > 18.0f)
         {
             filtered_weight = (0.50f * clean_weight) + (0.50f * filtered_weight);
