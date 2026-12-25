@@ -203,7 +203,7 @@ static void confirm_ice_and_calculate_factor(void)
         }
     }
 
-    float available_space = MAX_GLASS_VOLUME - (ice_weight * 1.1f); // 1.1 wegen Eis-Verdraengung (1 / 0.917)
+    float available_space = MAX_GLASS_VOLUME - (ice_weight * 1.1f); // 1.1 wegen Eis-Verdrängung (1 / 0.917)
 
     if (total_recipe_weight <= 0.0f)
     {
@@ -239,7 +239,7 @@ static void confirm_ice_and_calculate_factor(void)
     stable_measurements = 0;
     force_skip_ingredient = false;
     fake_weight = 0.0f;
-    skip_requested = 0; // Verhindert, dass ein Doppelklick waehrend scale_tara() Zutat 1 ueberspringt
+    skip_requested = 0; // Verhindert, dass ein Doppelklick während scale_tara() Zutat 1 überspringt
     current_state = STATE_POURING;
 }
 
@@ -258,7 +258,7 @@ void handle_state_pouring(void)
 
     web_current_weight = weight;
 
-    // LED-Ring alle 50 ms (20 Hz) aktualisieren, um unnoetige Stromspitzen zu vermeiden
+    // LED-Ring alle 50 ms (20 Hz) aktualisieren, um unnötige Stromspitzen zu vermeiden
     static int led_update_cnt = 0;
     if (++led_update_cnt >= 5)
     {
@@ -269,7 +269,7 @@ void handle_state_pouring(void)
     if (weight >= target || force_skip_ingredient)
     {
         stable_measurements++;
-        // 15 Durchlaeufe (150 ms) stabil ueber Zielgewicht (oder sofort bei Web-Skip)
+        // 15 Durchlaeufe (150 ms) stabil über Zielgewicht (oder sofort bei Web-Skip)
         if (stable_measurements >= 15 || force_skip_ingredient)
         {
             force_skip_ingredient = false;
@@ -287,7 +287,7 @@ void handle_state_pouring(void)
             else
             {
 #if USE_SCALE == 1
-                scale_tara(); // Fuer die naechste Zutat wieder auf 0.0 g tarieren
+                scale_tara(); // Für die nächste Zutat wieder auf 0.0 g tarieren
 #else
                 fake_weight = 0.0f;
 #endif
@@ -322,7 +322,7 @@ void handle_state_wait_remove(void)
     float current_weight = scale_get_weight_gram();
     web_current_weight = current_weight;
 
-    // Glas wurde mit auf 0.0 g tariert -> beim Abnehmen faellt das Gewicht deutlich ins Minus
+    // Glas wurde mit auf 0.0 g tariert -> beim Abnehmen fällt das Gewicht deutlich ins Minus
     static int remove_detect_cnt = 0;
     if (current_weight < -25.0f)
     {
@@ -333,7 +333,7 @@ void handle_state_wait_remove(void)
             printf("Glas entfernt. System setzt sich zurueck...\n");
             vTaskDelay(pdMS_TO_TICKS(1500));
 
-            scale_tara(); // Waage wieder fuer den naechsten Kunden auf 0.0 g nullen
+            scale_tara(); // Waage wieder für den nächsten Kunden auf 0.0 g nullen
             use_ice = false;
             recipe_scale_factor = 1.0f;
             current_ingredient_idx = 0;
@@ -370,7 +370,9 @@ void app_main(void)
 {
     nvs_flash_init();
     start_wlan_hotspot();
-    esp_wifi_set_max_tx_power(40); // Begrenzt Sendeleistung auf 10 dBm (halbiert ADC-Stoerimpulse)
+
+    esp_wifi_set_max_tx_power(40); // 40 * 0,25 dBm = 10 dBm   Begrenzt Sendeleistung auf 10 dBm (halbiert ADC-Stoerimpulse)
+
     start_webserver();
     setup_hardware();
     xTaskCreate(dns_server_task, "dns_server", 4096, NULL, 4, NULL);

@@ -265,12 +265,10 @@ static const char *HTML_BOTTOM =
     "<button class='cheat-btn' onclick='fetch(\"/skip\")'>SKIP</button>"
     "</body></html>";
 
-// Liefert die gesamte Rezeptdatenbank als maschinenlesbares JSON
 static esp_err_t api_recipes_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "application/json; charset=utf-8");
 
-    // Array öffnen
     httpd_resp_send_chunk(req, "[", 1);
 
     extern const int NUM_DRINKS;
@@ -284,14 +282,12 @@ static esp_err_t api_recipes_get_handler(httpd_req_t *req)
 
         for (int j = 0; j < drinks[i].num_ingredients; j++)
         {
-            // Leere Platzhalter überspringen
             if (strlen(drinks[i].ingredients[j].name) == 0)
                 continue;
 
             len = snprintf(buf, sizeof(buf), "{\"name\":\"%s\",\"weight\":%.1f}%s",
                            drinks[i].ingredients[j].name,
                            drinks[i].ingredients[j].target_weight,
-                           // Komma setzen, wenn es nicht die letzte gültige Zutat ist
                            (j < drinks[i].num_ingredients - 1 && strlen(drinks[i].ingredients[j + 1].name) > 0) ? "," : "");
             httpd_resp_send_chunk(req, buf, len);
         }
@@ -300,7 +296,6 @@ static esp_err_t api_recipes_get_handler(httpd_req_t *req)
         httpd_resp_send_chunk(req, buf, len);
     }
 
-    // Array schließen und Übertragung beenden
     httpd_resp_send_chunk(req, "]", 1);
     httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
@@ -316,15 +311,12 @@ static esp_err_t cancel_get_handler(httpd_req_t *req)
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    // 1. Statischen Kopfbereich senden
     httpd_resp_send_chunk(req, HTML_TOP, HTTPD_RESP_USE_STRLEN);
 
-    // 2. Tausche malloc gegen ein winziges lokales Array für EINEN Button
     char btn_buf[128];
     extern const int NUM_DRINKS;
     extern Drink drinks[];
 
-    // Schleife sendet jeden Button einzeln als Chunk an das Handy
     for (int i = 0; i < NUM_DRINKS; i++)
     {
         int len = snprintf(btn_buf, sizeof(btn_buf),
@@ -333,10 +325,8 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         httpd_resp_send_chunk(req, btn_buf, len);
     }
 
-    // 3. Statischen Fußbereich senden
     httpd_resp_send_chunk(req, HTML_BOTTOM, HTTPD_RESP_USE_STRLEN);
 
-    // 4. Chunked Transfer sauber abschließen
     httpd_resp_send_chunk(req, NULL, 0);
 
     return ESP_OK;
@@ -373,7 +363,6 @@ static esp_err_t skip_get_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// GANZ WICHTIG: Hier schnüren wir das JSON Paket mit den Rezeptdaten!
 static esp_err_t status_get_handler(httpd_req_t *req)
 {
     char json[250];
